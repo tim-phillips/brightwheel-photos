@@ -10,6 +10,9 @@ import piexif
 import requests
 from dotenv import load_dotenv
 
+# Start of Image, the two bytes every JPEG opens with
+JPEG_SOI = b"\xff\xd8"
+
 
 def main():
     """Runs brightwheel_photos cli"""
@@ -130,9 +133,22 @@ def main():
                         )
                         with open(photo_path, "wb") as f:
                             f.write(r.content)
-                        piexif.insert(
-                            build_exif_bytes(r.content, created_at, comment), photo_path
-                        )
+                        # not everything served here is a JPEG -- one activity
+                        # returns a HEIC under a .png extension -- and piexif
+                        # raises on anything without an SOI marker. The bytes
+                        # are already safely on disk at this point, so the
+                        # metadata is skipped rather than the whole photo.
+                        if r.content[:2] == JPEG_SOI:
+                            piexif.insert(
+                                build_exif_bytes(r.content, created_at, comment),
+                                photo_path,
+                            )
+                        else:
+                            print(
+                                f"saved photo from {created_at} without metadata: "
+                                f"not a JPEG (magic {r.content[:12]!r})",
+                                file=sys.stderr,
+                            )
                         print(f"downloaded photo from {created_at}")
                     elif activity["video_info"] is not None:
                         url = activity["video_info"]["downloadable_url"]
