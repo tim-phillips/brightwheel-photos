@@ -3,12 +3,10 @@
 import argparse
 import json
 from datetime import datetime, timezone
-import io
 import os
 import sys
 from urllib.parse import urlparse
 import piexif
-from PIL import Image
 import requests
 from dotenv import load_dotenv
 
@@ -120,16 +118,20 @@ def main():
                             )
                             continue
 
-                        # grab it
+                        # grab it -- the response body is written out verbatim
+                        # and the EXIF spliced in afterwards. Decoding it and
+                        # re-saving through Pillow would re-compress an
+                        # already lossy JPEG, costing roughly half the file
+                        # and dropping it to 4:2:0 chroma.
                         r = s.get(url)
-                        image = Image.open(io.BytesIO(r.content))
                         comment = activity["note"]
-                        exif = build_exif_bytes(image, created_at, comment)
-                        image.save(
-                            "{directory}/{path}.jpg".format(
-                                directory=args.directory, path=path
-                            ),
-                            exif=exif,
+                        photo_path = "{directory}/{path}.jpg".format(
+                            directory=args.directory, path=path
+                        )
+                        with open(photo_path, "wb") as f:
+                            f.write(r.content)
+                        piexif.insert(
+                            build_exif_bytes(r.content, created_at, comment), photo_path
                         )
                         print(f"downloaded photo from {created_at}")
                     elif activity["video_info"] is not None:
@@ -276,16 +278,19 @@ def find_activities(s, student_id, arg_since=None):
         page += 1
 
 
-def build_exif_bytes(image, created_date, comment):
-    """Given an image, a created date, and a comment, builds EXIF byte buffer"""
+def build_exif_bytes(jpeg_bytes, created_date, comment):
+    """Given JPEG bytes, a created date, and a comment, builds EXIF byte buffer
+
+    Reads from the raw bytes rather than a decoded image so the caller never
+    has to open the JPEG. piexif.load takes a JPEG byte string directly and
+    returns empty IFDs when the file carries no EXIF, which is the usual case
+    here -- Brightwheel's CDN renditions arrive stripped.
+    """
     exif_date_utc_colons = created_date.astimezone(timezone.utc).strftime(
         "%Y:%m:%d %H:%M:%S"
     )
     exif_offset_utc = "+00:00"
-    try:
-        exif = piexif.load(image.info["exif"])
-    except KeyError:
-        exif = {"0th": {}, "Exif": {}}
+    exif = piexif.load(jpeg_bytes)
     exif["0th"][piexif.ImageIFD.DateTime] = exif_date_utc_colons.encode("utf-8")
     exif["0th"][piexif.ImageIFD.TimeZoneOffset] = exif_offset_utc.encode("utf-8")
     exif["Exif"][piexif.ExifIFD.OffsetTime] = exif_offset_utc.encode("utf-8")
