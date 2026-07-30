@@ -6,7 +6,6 @@ from datetime import datetime, timezone
 import io
 import os
 import sys
-from urllib.parse import urlparse
 import piexif
 from PIL import Image
 import requests
@@ -108,10 +107,10 @@ def main():
 
                     if activity["media"] is not None:
                         url = activity["media"]["image_url"]
-                        path = urlparse(url).path.split("/")[-1][:-4]
                         created_at = datetime.strptime(
                             activity["created_at"], "%Y-%m-%dT%H:%M:%S.%f%z"
                         )
+                        path = build_media_path(created_at, activity["object_id"])
                         if args.skip_existing is True and os.path.isfile(
                             f"{args.directory}/{path}.jpg"
                         ):
@@ -134,10 +133,10 @@ def main():
                         print(f"downloaded photo from {created_at}")
                     elif activity["video_info"] is not None:
                         url = activity["video_info"]["downloadable_url"]
-                        path = urlparse(url).path.split("/")[-1][:-4]
                         created_at = datetime.strptime(
                             activity["created_at"], "%Y-%m-%dT%H:%M:%S.%f%z"
                         )
+                        path = build_media_path(created_at, activity["object_id"])
                         if args.skip_existing is True and os.path.isfile(
                             f"{args.directory}/{path}.mp4"
                         ):
@@ -274,6 +273,29 @@ def find_activities(s, student_id, arg_since=None):
                     return
             yield activity
         page += 1
+
+
+def build_media_path(created_at, object_id, tz=None):
+    """Builds the filename (without extension) for a photo or video
+
+    Named <YYYYMMDD>-<HHMMSS>_<activity object_id> in local time, so the feed
+    sorts chronologically and each file points back at its activity in the
+    archived JSONL. Photos and videos use the same scheme.
+
+    Nothing here comes from the media URL: Brightwheel's URL layout differs
+    between photos and videos, has changed shape before, and its embedded
+    timestamp only has one-second resolution -- two uploads in the same second
+    collide. The activity object_id is unique per activity, so it carries the
+    uniqueness on its own.
+
+    Timestamps are local because the feed spans daycare hours; in UTC roughly
+    a sixth of them roll past midnight onto the following date. `tz` overrides
+    the system zone, which exists so tests are not machine-dependent.
+    """
+    local = created_at.astimezone(tz)
+    return "{stamp}_{object_id}".format(
+        stamp=local.strftime("%Y%m%d-%H%M%S"), object_id=object_id
+    )
 
 
 def build_exif_bytes(image, created_date, comment):
