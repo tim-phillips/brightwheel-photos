@@ -2,7 +2,7 @@
 
 import argparse
 import json
-from datetime import datetime, timezone
+from datetime import datetime
 import io
 import os
 import sys
@@ -109,14 +109,12 @@ def main():
                     if activity["media"] is not None:
                         url = activity["media"]["image_url"]
                         path = urlparse(url).path.split("/")[-1][:-4]
-                        created_at = datetime.strptime(
-                            activity["created_at"], "%Y-%m-%dT%H:%M:%S.%f%z"
-                        )
+                        event_at = activity_datetime(activity)
                         if args.skip_existing is True and os.path.isfile(
                             f"{args.directory}/{path}.jpg"
                         ):
                             print(
-                                f"skipping download of photo {created_at}, file exists already"
+                                f"skipping download of photo {event_at}, file exists already"
                             )
                             continue
 
@@ -124,25 +122,23 @@ def main():
                         r = s.get(url)
                         image = Image.open(io.BytesIO(r.content))
                         comment = activity["note"]
-                        exif = build_exif_bytes(image, created_at, comment)
+                        exif = build_exif_bytes(image, event_at, comment)
                         image.save(
                             "{directory}/{path}.jpg".format(
                                 directory=args.directory, path=path
                             ),
                             exif=exif,
                         )
-                        print(f"downloaded photo from {created_at}")
+                        print(f"downloaded photo from {event_at}")
                     elif activity["video_info"] is not None:
                         url = activity["video_info"]["downloadable_url"]
                         path = urlparse(url).path.split("/")[-1][:-4]
-                        created_at = datetime.strptime(
-                            activity["created_at"], "%Y-%m-%dT%H:%M:%S.%f%z"
-                        )
+                        event_at = activity_datetime(activity)
                         if args.skip_existing is True and os.path.isfile(
                             f"{args.directory}/{path}.mp4"
                         ):
                             print(
-                                f"skipping download of video {created_at}, file exists already"
+                                f"skipping download of video {event_at}, file exists already"
                             )
                             continue
 
@@ -159,7 +155,7 @@ def main():
                             ) as f:
                                 for chunk in r.iter_content(chunk_size=128):
                                     f.write(chunk)
-                                print(f"downloaded video from {created_at} from {url}")
+                                print(f"downloaded video from {event_at} from {url}")
         except KeyboardInterrupt:
             print("\nDownload interrupted by user. Exiting gracefully.", file=sys.stderr)
             sys.exit(130)  # Standard exit code for SIGINT
@@ -276,27 +272,67 @@ def find_activities(s, student_id, arg_since=None):
         page += 1
 
 
-def build_exif_bytes(image, created_date, comment):
-    """Given an image, a created date, and a comment, builds EXIF byte buffer"""
-    exif_date_utc_colons = created_date.astimezone(timezone.utc).strftime(
-        "%Y:%m:%d %H:%M:%S"
-    )
-    exif_offset_utc = "+00:00"
+def activity_datetime(activity):
+    """Returns the moment an activity documents, as an aware datetime
+
+    This is `event_date`, the time the activity is logged for -- not
+    `created_at`, which is when a teacher got around to uploading it. The two
+    are usually close but often are not: across a full feed roughly half the
+    media trails its event by more than an hour, some by days, and a twentieth
+    lands on a different calendar day entirely.
+
+    `event_date` is also what --since and --before already filter on, so
+    reading it here keeps the filter, the filename and the EXIF in agreement.
+    """
+    return datetime.strptime(activity["event_date"], "%Y-%m-%dT%H:%M:%S.%f%z")
+
+
+def exif_offset(moment):
+    """Formats a moment's UTC offset the way EXIF spells it, as +HH:MM"""
+    total_minutes = int(moment.utcoffset().total_seconds()) // 60
+    sign = "-" if total_minutes < 0 else "+"
+    hours, minutes = divmod(abs(total_minutes), 60)
+    return "{}{:02d}:{:02d}".format(sign, hours, minutes)
+
+
+def build_exif_bytes(image, event_date, comment, tz=None):
+    """Given an image, the moment it documents, and a comment, builds EXIF
+
+    Timestamps are written as local wall clock with the offset alongside,
+    which is what DateTimeOriginal means -- the reading on the clock where the
+    picture was taken. Normalising to UTC and declaring +00:00 encodes the
+    same instant but asserts the photo was taken in the UTC zone, and any
+    reader that ignores the offset tag then shows a time 7-8 hours out. That
+    matters here because the feed clusters around pickup time, so in UTC about
+    a sixth of it rolls past midnight onto the following date.
+
+    `tz` overrides the system zone, which exists so tests are not
+    machine-dependent. build_media_path takes the same argument for the same
+    reason, and the two must agree or the filename and the metadata will
+    disagree about what day a photo belongs to.
+    """
+    local = event_date.astimezone(tz)
+    exif_date_colons = local.strftime("%Y:%m:%d %H:%M:%S")
+    exif_offset_local = exif_offset(local)
     try:
         exif = piexif.load(image.info["exif"])
     except KeyError:
         exif = {"0th": {}, "Exif": {}}
-    exif["0th"][piexif.ImageIFD.DateTime] = exif_date_utc_colons.encode("utf-8")
-    exif["0th"][piexif.ImageIFD.TimeZoneOffset] = exif_offset_utc.encode("utf-8")
-    exif["Exif"][piexif.ExifIFD.OffsetTime] = exif_offset_utc.encode("utf-8")
+    exif["0th"][piexif.ImageIFD.DateTime] = exif_date_colons.encode("utf-8")
+    # TimeZoneOffset (0x882A) is deliberately not written. It is an integer
+    # count of hours, so the "+00:00" string this used to carry was stored as
+    # six numbers -- the ASCII codepoints -- and read back as an offset of 43
+    # hours. It cannot be written correctly either: piexif types the tag as an
+    # unsigned Long, so no zone west of Greenwich fits in it. The offset
+    # belongs in the OffsetTime* tags below, which are ASCII and hold it
+    # exactly, including zones that are not a whole number of hours.
+    exif["Exif"][piexif.ExifIFD.OffsetTime] = exif_offset_local.encode("utf-8")
 
-    exif["Exif"][piexif.ExifIFD.DateTimeOriginal] = exif_date_utc_colons.encode("utf-8")
-    exif["Exif"][piexif.ExifIFD.OffsetTimeOriginal] = exif_offset_utc.encode("utf-8")
+    exif["Exif"][piexif.ExifIFD.DateTimeOriginal] = exif_date_colons.encode("utf-8")
+    exif["Exif"][piexif.ExifIFD.OffsetTimeOriginal] = exif_offset_local.encode("utf-8")
 
-    exif["Exif"][piexif.ExifIFD.DateTimeDigitized] = exif_date_utc_colons.encode(
-        "utf-8"
-    )
-    exif["Exif"][piexif.ExifIFD.OffsetTimeDigitized] = exif_offset_utc.encode("utf-8")
+    exif["Exif"][piexif.ExifIFD.DateTimeDigitized] = exif_date_colons.encode("utf-8")
+    exif["Exif"][piexif.ExifIFD.OffsetTimeDigitized] = exif_offset_local.encode("utf-8")
 
     if comment:
         exif["0th"][piexif.ImageIFD.ImageDescription] = comment.encode("utf-8")
