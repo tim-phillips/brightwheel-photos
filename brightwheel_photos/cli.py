@@ -2,16 +2,14 @@
 
 import argparse
 import json
-from datetime import datetime, timezone
+from datetime import datetime
 import os
 import sys
 from urllib.parse import urlparse
-import piexif
 import requests
 from dotenv import load_dotenv
 
-# Start of Image, the two bytes every JPEG opens with
-JPEG_SOI = b"\xff\xd8"
+from brightwheel_photos.metadata import write_photo, write_video_caption
 
 
 def main():
@@ -121,34 +119,13 @@ def main():
                             )
                             continue
 
-                        # grab it -- the response body is written out verbatim
-                        # and the EXIF spliced in afterwards. Decoding it and
-                        # re-saving through Pillow would re-compress an
-                        # already lossy JPEG, costing roughly half the file
-                        # and dropping it to 4:2:0 chroma.
+                        # grab it
                         r = s.get(url)
                         comment = activity["note"]
                         photo_path = "{directory}/{path}.jpg".format(
                             directory=args.directory, path=path
                         )
-                        with open(photo_path, "wb") as f:
-                            f.write(r.content)
-                        # not everything served here is a JPEG -- one activity
-                        # returns a HEIC under a .png extension -- and piexif
-                        # raises on anything without an SOI marker. The bytes
-                        # are already safely on disk at this point, so the
-                        # metadata is skipped rather than the whole photo.
-                        if r.content[:2] == JPEG_SOI:
-                            piexif.insert(
-                                build_exif_bytes(r.content, created_at, comment),
-                                photo_path,
-                            )
-                        else:
-                            print(
-                                f"saved photo from {created_at} without metadata: "
-                                f"not a JPEG (magic {r.content[:12]!r})",
-                                file=sys.stderr,
-                            )
+                        write_photo(photo_path, r.content, created_at, comment)
                         print(f"downloaded photo from {created_at}")
                     elif activity["video_info"] is not None:
                         url = activity["video_info"]["downloadable_url"]
@@ -167,17 +144,20 @@ def main():
                         # grab it -- for some reason we need to use a new session to
                         # get the video content; using the existing session results
                         # in a permission denied error
+                        video_path = "{directory}/{path}.mp4".format(
+                            directory=args.directory, path=path
+                        )
                         with requests.Session() as vs:
                             r = vs.get(url, stream=True)
-                            with open(
-                                "{directory}/{path}.mp4".format(
-                                    directory=args.directory, path=path
-                                ),
-                                "wb",
-                            ) as f:
+                            with open(video_path, "wb") as f:
                                 for chunk in r.iter_content(chunk_size=128):
                                     f.write(chunk)
-                                print(f"downloaded video from {created_at} from {url}")
+                            print(f"downloaded video from {created_at} from {url}")
+
+                        # the file has to be closed before mutagen reopens it
+                        comment = activity["note"]
+                        if comment:
+                            write_video_caption(video_path, comment)
         except KeyboardInterrupt:
             print("\nDownload interrupted by user. Exiting gracefully.", file=sys.stderr)
             sys.exit(130)  # Standard exit code for SIGINT
@@ -292,36 +272,6 @@ def find_activities(s, student_id, arg_since=None):
                     return
             yield activity
         page += 1
-
-
-def build_exif_bytes(jpeg_bytes, created_date, comment):
-    """Given JPEG bytes, a created date, and a comment, builds EXIF byte buffer
-
-    Reads from the raw bytes rather than a decoded image so the caller never
-    has to open the JPEG. piexif.load takes a JPEG byte string directly and
-    returns empty IFDs when the file carries no EXIF, which is the usual case
-    here -- Brightwheel's CDN renditions arrive stripped.
-    """
-    exif_date_utc_colons = created_date.astimezone(timezone.utc).strftime(
-        "%Y:%m:%d %H:%M:%S"
-    )
-    exif_offset_utc = "+00:00"
-    exif = piexif.load(jpeg_bytes)
-    exif["0th"][piexif.ImageIFD.DateTime] = exif_date_utc_colons.encode("utf-8")
-    exif["0th"][piexif.ImageIFD.TimeZoneOffset] = exif_offset_utc.encode("utf-8")
-    exif["Exif"][piexif.ExifIFD.OffsetTime] = exif_offset_utc.encode("utf-8")
-
-    exif["Exif"][piexif.ExifIFD.DateTimeOriginal] = exif_date_utc_colons.encode("utf-8")
-    exif["Exif"][piexif.ExifIFD.OffsetTimeOriginal] = exif_offset_utc.encode("utf-8")
-
-    exif["Exif"][piexif.ExifIFD.DateTimeDigitized] = exif_date_utc_colons.encode(
-        "utf-8"
-    )
-    exif["Exif"][piexif.ExifIFD.OffsetTimeDigitized] = exif_offset_utc.encode("utf-8")
-
-    if comment:
-        exif["0th"][piexif.ImageIFD.ImageDescription] = comment.encode("utf-8")
-    return piexif.dump(exif)
 
 
 if __name__ == "__main__":
